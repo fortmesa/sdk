@@ -1,0 +1,277 @@
+name: Import snapshot
+
+# FMDEV-1398, ported from fmmcp-local (FMDEV-1081, FMDEV-1105; design FMDEV-1075, PO rulings D4,
+# 2 and 3 Dec 2026). The "latest" stage of fmweb-sdk publishing. It runs in THIS repo,
+# github.com/fortmesa/sdk, whose trunk is `master`.
+#
+#   next    the private repo's publish-public.yml pushes every checked snapshot as
+#             the INTERNAL package ghcr.io/fortmesa-private/fmweb-sdk-snapshot,
+#             tagged vX.Y.Z-<sha7> and labelled with the public `master` it was built on
+#   latest  this workflow, two jobs:
+#             resolve  finds the snapshot (the newest one built on the current public
+#                      `master`, or the package tag given) and its REGISTRY digest, and
+#                      shows both in the run summary. No approval needed.
+#             import   waits for a CP account to approve the `import` environment,
+#                      then pulls that digest with its own GITHUB_TOKEN, checks it,
+#                      fast-forwards `master`, pushes the tag, and STOPS.
+#   The sdk publishes to no registry, so there is no prod stage. This workflow holds
+#   no `actions: write`, and a tag pushed with GITHUB_TOKEN starts no workflow.
+#
+# No stored credential (D4). The package is internal, so any repo in the enterprise
+# may read it, and list its tags, with its own GITHUB_TOKEN (pull: FMDEV-1075 canary
+# run 46971176624; tag list: HTTP 200 in import run 47166653839).
+#
+# Workflow changes cannot come this way: GITHUB_TOKEN may not push a commit that
+# changes .github/workflows/. The import job refuses such a snapshot before it pushes
+# anything; that change goes to `master` by a CP hand upload of the workflow file
+# (RELEASING.md in the private repo).
+
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: 'Package tag (vX.Y.Z-<sha7>). Empty: the newest snapshot built on the current master'
+        required: false
+        default: ''
+        type: string
+  # The swarm requests an import by putting the `import-request` label on the pinned
+  # "Import requests" issue (PO ruling 3 Dec 2026). Only the label name, the actor and
+  # the issue NUMBER are read; issue text never is (it is public, anyone can write it).
+  issues:
+    types: [labeled]
+
+permissions: {}
+
+# One import runs and one waits. A label event for any other label gets a group of its
+# own, so it can never displace a waiting import request.
+concurrency:
+  group: ${{ (github.event_name != 'issues' || github.event.label.name == 'import-request') && 'import' || format('import-ignored-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Find the snapshot and its registry digest
+    # A label request counts only for `import-request`, put on by an allowlisted login
+    # (the swarm's, or a CP account). The CP approval in `import` still gates the push.
+    # triggering_actor, not actor: on a re-run `actor` stays whoever labelled the issue,
+    # so another writer's re-run would otherwise ride an allowed request.
+    if: >-
+      github.repository == 'fortmesa/sdk' && github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && github.event.label.name == 'import-request' &&
+      contains(fromJSON('["matthewfisch","mfcp-fortmesa","ds-fortmesa"]'), github.triggering_actor)))
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      packages: read # list the internal package's tags and read its manifests
+    outputs:
+      digest: ${{ steps.find.outputs.digest }}
+      tag: ${{ steps.find.outputs.tag }}
+      version: ${{ steps.find.outputs.version }}
+    env:
+      PUBLIC_URL: https://github.com/fortmesa/sdk.git
+      PACKAGE: fortmesa-private/fmweb-sdk-snapshot
+      SNAPSHOT: ${{ inputs.snapshot }}
+    steps:
+      - name: Find the snapshot
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TIP="$(git ls-remote "$PUBLIC_URL" refs/heads/master | cut -f1)"
+          PUBLIC_TAGS="$(git ls-remote --tags "$PUBLIC_URL" | sed -nE 's#^[0-9a-f]+\trefs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p')"
+          export TIP PUBLIC_TAGS
+          cat > "$RUNNER_TEMP/resolve.mjs" <<'JS'
+          const { GH_TOKEN, GITHUB_ACTOR, PACKAGE, SNAPSHOT, TIP, PUBLIC_TAGS, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY } = process.env;
+          const fs = await import('node:fs');
+          const die = (m) => { console.log(`FATAL - ${m}`); process.exit(1); };
+          const TAG_RE = /^v(\d+)\.(\d+)\.(\d+)-([0-9a-f]{7})$/;
+          const ACCEPT = [
+            'application/vnd.oci.image.index.v1+json',
+            'application/vnd.oci.image.manifest.v1+json',
+            'application/vnd.docker.distribution.manifest.list.v2+json',
+            'application/vnd.docker.distribution.manifest.v2+json',
+          ].join(', ');
+          const basic = Buffer.from(`${GITHUB_ACTOR}:${GH_TOKEN}`).toString('base64');
+          const tr = await fetch(`https://ghcr.io/token?scope=repository:${PACKAGE}:pull&service=ghcr.io`, {
+            headers: { Authorization: `Basic ${basic}` },
+          });
+          if (!tr.ok) die(`registry token: HTTP ${tr.status}`);
+          const auth = { Authorization: `Bearer ${(await tr.json()).token}` };
+          const reg = async (path, accept) => {
+            const r = await fetch(`https://ghcr.io/v2/${PACKAGE}/${path}`, { headers: { ...auth, Accept: accept ?? ACCEPT } });
+            if (!r.ok) die(`GET ${path}: HTTP ${r.status}`);
+            return r;
+          };
+          const tags = [];
+          for (let path = 'tags/list?n=1000'; path; ) {
+            const r = await reg(path, 'application/json');
+            tags.push(...((await r.json()).tags ?? []));
+            const next = /<\/v2\/[^>]+\/(tags\/list\?[^>]+)>; rel="next"/.exec(r.headers.get('link') ?? '');
+            path = next ? next[1] : '';
+          }
+          const published = new Set(PUBLIC_TAGS.split('\n').filter(Boolean));
+          let names;
+          if (SNAPSHOT) {
+            if (!TAG_RE.test(SNAPSHOT)) die(`'${SNAPSHOT}' is not a package tag vX.Y.Z-<sha7>`);
+            if (!tags.includes(SNAPSHOT)) die(`no package tag ${SNAPSHOT}`);
+            names = [SNAPSHOT];
+          } else {
+            names = tags.filter((t) => TAG_RE.test(t) && !published.has(t.replace(/-[0-9a-f]{7}$/, '')));
+          }
+          const rows = [];
+          for (const tag of names) {
+            const r = await reg(`manifests/${tag}`);
+            const digest = r.headers.get('docker-content-digest');
+            if (!/^sha256:[0-9a-f]{64}$/.test(digest ?? '')) die(`no registry digest for ${tag}`);
+            let m = await r.json();
+            if (m.manifests) {
+              const img = m.manifests.find((d) => d.platform?.os && d.platform.os !== 'unknown');
+              if (!img) die(`${tag}: index has no image manifest`);
+              m = await (await reg(`manifests/${img.digest}`)).json();
+            }
+            const cfg = await (await reg(`blobs/${m.config.digest}`, 'application/json')).json();
+            const labels = cfg.config?.Labels ?? {};
+            rows.push({ tag, digest, created: cfg.created ?? '', version: tag.replace(/^v|-[0-9a-f]{7}$/g, ''),
+              base: labels['com.fortmesa.snapshot.base'] ?? '(none)' });
+          }
+          const pick = SNAPSHOT
+            ? rows[0]
+            : rows.filter((x) => x.base === TIP).sort((a, b) => b.created.localeCompare(a.created))[0];
+          const lines = [
+            `### Snapshot to import`,
+            '',
+            pick
+              ? `**${pick.tag}** (version ${pick.version}), registry digest \`${pick.digest}\`, built on \`${pick.base}\`.`
+              : `**None.** No unpublished snapshot is built on the public master \`${TIP}\`.`,
+            '',
+            `Public master: \`${TIP}\`. Candidates:`,
+            '',
+            '| Package tag | Built on | Created | Digest |',
+            '|---|---|---|---|',
+            ...rows.map((x) => `| ${x.tag} | \`${x.base.slice(0, 7)}\` | ${x.created} | \`${x.digest.slice(0, 19)}...\` |`),
+          ];
+          fs.appendFileSync(GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+          console.log(lines.join('\n'));
+          if (!pick) die('nothing to import: run "Publish snapshot package" in the private repo, then run this again');
+          fs.appendFileSync(GITHUB_OUTPUT, `digest=${pick.digest}\ntag=${pick.tag}\nversion=${pick.version}\n`);
+          JS
+          node "$RUNNER_TEMP/resolve.mjs"
+
+  import:
+    name: Import the snapshot to master and tag it
+    needs: resolve
+    if: github.repository == 'fortmesa/sdk' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: import
+    permissions:
+      contents: write # push master and the tag, nothing else
+      packages: read # pull the internal snapshot package
+    env:
+      PUBLIC_URL: https://github.com/fortmesa/sdk.git
+      IMAGE: ghcr.io/fortmesa-private/fmweb-sdk-snapshot
+      DIGEST: ${{ needs.resolve.outputs.digest }}
+      WANT_VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false # the push step sets its own header, for that step only
+
+      - name: Pull the package by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "FATAL - digest must be sha256:<64 hex>"; exit 1; }
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull -q "${IMAGE}@${DIGEST}"
+          got="$(docker inspect --format '{{index .RepoDigests 0}}' "${IMAGE}@${DIGEST}" | sed 's/.*@//')"
+          [[ "$got" == "$DIGEST" ]] || { echo "FATAL - pulled digest ${got} is not ${DIGEST}"; exit 1; }
+          mkdir -p in
+          cid="$(docker create "${IMAGE}@${DIGEST}" /manifest.json)"
+          docker cp "${cid}:/snapshot.bundle" in/snapshot.bundle
+          docker cp "${cid}:/manifest.json" in/manifest.json
+          docker rm -f "$cid" >/dev/null
+          docker logout ghcr.io
+          cat in/manifest.json
+
+      - name: Check the snapshot before anything is pushed
+        run: |
+          set -euo pipefail
+          field() { node -e 'const m=require("./in/manifest.json");const v=m[process.argv[1]];if(v===undefined||v===null||v===""){process.exit(1)};process.stdout.write(String(v))' "$1"; }
+          [[ "$(field schema)" == "1" ]] || { echo "FATAL - unknown manifest schema"; exit 1; }
+          VERSION="$(field version)"; TAG="$(field tag)"; BASE="$(field base)"; COMMIT="$(field commit)"; TREE="$(field tree)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$TAG" == "v${VERSION}" ]] || { echo "FATAL - bad version/tag in manifest"; exit 1; }
+          [[ "$VERSION" == "$WANT_VERSION" ]] || { echo "FATAL - package holds ${VERSION}, resolve announced ${WANT_VERSION}"; exit 1; }
+
+          git fetch -q --tags "$PUBLIC_URL" "+refs/heads/master:refs/remotes/origin/master"
+          TIP="$(git rev-parse refs/remotes/origin/master)"
+          [[ "$TIP" == "$BASE" ]] || { echo "FATAL - master moved: tip ${TIP}, snapshot base ${BASE}. Use a newer snapshot."; exit 1; }
+
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then echo "FATAL - ${TAG} already exists"; exit 1; fi
+          MM="${VERSION%.*}"; PATCH="${VERSION##*.}"
+          HIGH="$(git tag -l "v${MM}.*" | sed -nE "s/^v${MM//./\\.}\.([0-9]+)$/\1/p" | sort -n | tail -1)"
+          [[ "$PATCH" == "$(( ${HIGH:-0} + 1 ))" ]] || { echo "FATAL - ${TAG} is not the highest v${MM}.* (${HIGH:-none}) + 1"; exit 1; }
+
+          git bundle verify -q in/snapshot.bundle
+          git fetch -q in/snapshot.bundle "+refs/heads/snapshot:refs/import/snapshot"
+          [[ "$(git rev-parse refs/import/snapshot)" == "$COMMIT" ]] || { echo "FATAL - bundle commit is not the manifest's"; exit 1; }
+          [[ "$(git rev-parse "${COMMIT}^{tree}")" == "$TREE" ]] || { echo "FATAL - tree is not the manifest's"; exit 1; }
+          [[ "$(git rev-list --count "${BASE}..${COMMIT}")" == "1" && "$(git rev-parse "${COMMIT}^")" == "$BASE" ]] ||
+            { echo "FATAL - the snapshot is not exactly one commit on master"; exit 1; }
+          git show "${COMMIT}:package.json" | grep -q "\"version\": \"${VERSION}\"" || { echo "FATAL - package.json is not ${VERSION}"; exit 1; }
+          [[ -n "$(git ls-tree --name-only "$COMMIT" -- .github/workflows/import.yml)" ]] || { echo "FATAL - import.yml missing"; exit 1; }
+          if ! git diff --quiet "$BASE" "$COMMIT" -- .github/workflows; then
+            git diff --stat "$BASE" "$COMMIT" -- .github/workflows
+            echo "FATAL - this snapshot changes .github/workflows; GITHUB_TOKEN cannot push it. Upload the workflow by hand first (RELEASING.md in the private repo)."
+            exit 1
+          fi
+          { echo "VERSION=${VERSION}"; echo "TAG=${TAG}"; echo "COMMIT=${COMMIT}"; echo "BASE=${BASE}"; } >> "$GITHUB_ENV"
+
+      - name: Push master, then the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+          # The token goes in a header for this URL only, never in a URL.
+          git config "http.${PUBLIC_URL}.extraheader" \
+            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          # master first, so the tag always points at a commit master has. A plain
+          # fast-forward: if master moved since the check, git refuses.
+          git push "$PUBLIC_URL" "${COMMIT}:refs/heads/master"
+          git tag -a "$TAG" "$COMMIT" -m "Release ${TAG}"
+          git push "$PUBLIC_URL" "refs/tags/${TAG}"
+          git config --unset-all "http.${PUBLIC_URL}.extraheader"
+          {
+            echo "### Imported ${TAG}"
+            echo ""
+            echo "master: \`${BASE}\` -> \`${COMMIT}\`, tag \`${TAG}\`, package \`${IMAGE}@${DIGEST}\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Takes the label off again, whatever happened, so the next request is a fresh
+  # `labeled` event. The only job that may write to issues, and it reads no issue text.
+  unlabel:
+    name: Remove the import-request label
+    needs: [resolve, import]
+    if: >-
+      always() && github.event_name == 'issues' && github.event.label.name == 'import-request' &&
+      github.repository == 'fortmesa/sdk'
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    permissions:
+      issues: write # remove one label from the request issue
+    steps:
+      - name: Remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          [[ "$ISSUE" =~ ^[0-9]+$ ]] || { echo "FATAL - bad issue number"; exit 1; }
+          gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}/labels/import-request" >/dev/null ||
+            echo "label already gone"
