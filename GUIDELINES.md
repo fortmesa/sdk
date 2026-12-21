@@ -29,6 +29,5 @@ Vulnerabilities must have:
 
 ## Release Process
 
-1. Update version in package.json
-2. Push to origin (Bitbucket)
-3. Consider syncing to github remote
+The release process (stages, who does each step, what each checks) is `RELEASING.md` in the private
+repository. Read it before any release step.

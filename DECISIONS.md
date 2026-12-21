@@ -28,10 +28,10 @@
 **Status**: Active (v1.5+).
 **Implementation**: `transformRequest` in axios config.
 
-## [ACCEPTED] Dual Remote Pattern
+## [SUPERSEDED] Dual Remote Pattern
 **Context**: Private development, public distribution.
-**Decision**: 
-- `origin` → Bitbucket (private, authoritative)
-- `github` → GitHub (public mirror)
-**Status**: Active.
-**Release Process**: Push to origin first, then optionally sync to github.
+**Decision**:
+- `origin` -> Bitbucket (private, authoritative)
+- `github` -> GitHub (public mirror)
+**Status**: Superseded by FMDEV-1398. The private repo `fortmesa-private/fmweb-sdk` is the source. The public repo
+`fortmesa/sdk` receives snapshots of it through `import.yml`. See `RELEASING.md` in the private repo.

@@ -1,6 +1,6 @@
 {
   "name": "fmweb-sdk",
-  "version": "0.2.0",
+  "version": "1.5.4",
   "main": "lib/index.js",
   "files": [
     "lib/"

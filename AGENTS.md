@@ -2,7 +2,8 @@
 
 > [!CAUTION]
 > This branch is for documentation and knowledge capture only.
-> The authoritative source is **Bitbucket** (origin) with a public mirror on **GitHub**.
+> The authoritative source is the private GitHub repo **fortmesa-private/fmweb-sdk** (trunk `main`). The public
+> repo **github.com/fortmesa/sdk** (trunk `master`) gets one snapshot commit per release.
 
 **Back to Root Map**: [fm-devcontainer/AGENTS.md](../fm-devcontainer/AGENTS.md)
 
@@ -141,8 +142,11 @@ await fmsdk.submit({
 
 | Remote | URL | Purpose |
 |:-------|:----|:--------|
-| `origin` | bitbucket.org/fortmesa/fmweb-sdk | Private (authoritative) |
-| `github` | github.com/fortmesa/sdk | Public mirror |
+| `origin` | github.com/fortmesa-private/fmweb-sdk | Private (authoritative), trunk `main` |
+| `github` | github.com/fortmesa/sdk | Public, trunk `master`, fed by snapshot import |
+
+**The release process** (stages, who does each step, what each checks) is `RELEASING.md` in the private
+repository. Read it before any release step.
 
 ## Related Documentation
 
